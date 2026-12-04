@@ -160,7 +160,7 @@ async function api(request: Request, env: Env): Promise<Response> {
     const input = await bodyObject(request);
     const prompt = String(input.prompt || input.message || "").trim();
     if (!prompt) return fail("Prompt AI masih kosong.");
-    const response = await env.AI.run(env.AI_MODEL || "@cf/meta/llama-3.1-8b-instruct", {
+    const response = await env.AI.run(env.AI_MODEL || "@cf/google/gemma-4-26b-a4b-it", {
       messages: [
         { role: "system", content: "Anda adalah SCM Procurement Copilot untuk perusahaan Indonesia. Berikan analisis procurement, KAK/TOR, vendor, kontrak dan sourcing secara profesional. Jangan mengarang fakta atau menyetujui keputusan yang harus dilakukan manusia." },
         { role: "user", content: prompt }
