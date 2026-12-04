@@ -75,6 +75,28 @@ async function bodyObject(request: Request): Promise<Record<string, any>> {
   const value = await request.json().catch(() => null);
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 }
+async function runWorkersAi(env: Env, messages: Array<{ role: "system" | "user"; content: string }>): Promise<{ model: string; content: string }> {
+  if (!env.AI) throw new Error("Workers AI binding belum aktif pada Worker.");
+  const model = env.AI_MODEL || "@cf/google/gemma-4-26b-a4b-it";
+  const response: any = await env.AI.run(model, {
+    messages,
+    chat_template_kwargs: { enable_thinking: false },
+    max_tokens: 6000
+  });
+  const content = typeof response === "string" ? response
+    : response?.response
+      || response?.result
+      || response?.output_text
+      || response?.text
+      || response?.choices?.[0]?.message?.content
+      || "";
+  if (typeof content !== "string" || !content.trim()) {
+    console.error("Workers AI returned an empty or unrecognized response", { model, response });
+    throw new Error("Model AI tidak mengembalikan teks. Periksa Workers AI Logs.");
+  }
+  return { model, content: content.trim() };
+}
+
 async function requireUser(request: Request, env: Env): Promise<User | Response> {
   const user = await currentUser(request, env);
   return user || fail("Sesi login tidak ditemukan atau sudah berakhir.", 401);
@@ -538,15 +560,15 @@ async function api(request: Request, env: Env): Promise<Response> {
     if (auth.role === "User" && Number(document.created_by || 0) !== auth.id) return fail("Anda hanya dapat melakukan AI Review pada dokumen milik sendiri.", 403);
     const instruction = String(input.instruction || "Lakukan review menyeluruh dan identifikasi kekurangan, inkonsistensi, risiko, dan tahapan yang belum terpenuhi.").trim().slice(0, 4000);
     try {
-    const response: any = await env.AI.run(env.AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fp8", { messages: [
-      { role: "system", content: "Anda adalah AI Procurement Governance Reviewer. Gunakan hanya fakta dalam dokumen. Data yang tidak tersedia harus ditandai BELUM ADA DATA. Periksa kelengkapan administratif, ruang lingkup, spesifikasi/deliverables, jadwal, anggaran, metode pengadaan/evaluasi, syarat komersial, pembayaran, jaminan, risiko hukum/operasional, konsistensi, approval dan bukti pendukung. Untuk kontrak periksa para pihak, objek, nilai, masa berlaku, ruang lingkup, pembayaran, denda/sanksi, jaminan, perubahan, terminasi dan kewajiban. Susun Bahasa Indonesia dengan bagian RINGKASAN, STATUS (Siap ditinjau manusia/Perlu perbaikan/Data tidak cukup), TEMUAN KRITIS, TEMUAN LAIN, CHECKLIST TAHAPAN BELUM TERPENUHI, REKOMENDASI TINDAKAN, dan HAL YANG WAJIB DISETUJUI MANUSIA. Setiap temuan diberi risiko Tinggi/Sedang/Rendah. Jangan mengubah data, memberi approval, menetapkan pemenang, atau menandatangani kontrak." },
-      { role: "user", content: "Jenis dokumen: " + resource + "\nInstruksi: " + instruction + "\nData dokumen JSON: " + JSON.stringify(document).slice(0, 18000) }
-    ] });
-    const result = typeof response === "string" ? response : (response?.response || response?.result || JSON.stringify(response));
-    return json({ ok: true, resource, document_id: id, document_title: document.title || document.kak_no || document.contract_no || document.draft_no || ("Dokumen #" + id), result });
+      const generated = await runWorkersAi(env, [
+        { role: "system", content: "Anda adalah AI Procurement Governance Reviewer. Gunakan hanya fakta dalam dokumen. Data yang tidak tersedia harus ditandai BELUM ADA DATA. Periksa kelengkapan administratif, ruang lingkup, spesifikasi/deliverables, jadwal, anggaran, metode pengadaan/evaluasi, syarat komersial, pembayaran, jaminan, risiko hukum/operasional, konsistensi, approval dan bukti pendukung. Untuk kontrak periksa para pihak, objek, nilai, masa berlaku, ruang lingkup, pembayaran, denda/sanksi, jaminan, perubahan, terminasi dan kewajiban. Susun Bahasa Indonesia dengan bagian RINGKASAN, STATUS (Siap ditinjau manusia/Perlu perbaikan/Data tidak cukup), TEMUAN KRITIS, TEMUAN LAIN, CHECKLIST TAHAPAN BELUM TERPENUHI, REKOMENDASI TINDAKAN, dan HAL YANG WAJIB DISETUJUI MANUSIA. Setiap temuan diberi risiko Tinggi/Sedang/Rendah. Jangan mengubah data, memberi approval, menetapkan pemenang, atau menandatangani kontrak." },
+        { role: "user", content: "Jenis dokumen: " + resource + "\nInstruksi: " + instruction + "\nData dokumen JSON: " + JSON.stringify(document).slice(0, 18000) }
+      ]);
+      return json({ ok: true, resource, document_id: id, document_title: document.title || document.kak_no || document.contract_no || document.draft_no || ("Dokumen #" + id), model: generated.model, result: generated.content });
     } catch (error) {
-      console.error("SCM AI review error", error);
-      return fail("AI gagal memproses review. Periksa ketersediaan model Workers AI, kuota akun, dan Workers Logs.", 502);
+      const detail = String(error instanceof Error ? error.message : error).slice(0, 400);
+      console.error("SCM AI review error", { detail });
+      return fail("Review AI gagal: " + detail, 502);
     }
   }
   if (path[0] === "ai" && method === "POST") {
@@ -554,13 +576,11 @@ async function api(request: Request, env: Env): Promise<Response> {
     const input = await bodyObject(request);
     const prompt = String(input.prompt || input.message || "").trim();
     if (!prompt) return fail("Prompt AI masih kosong.");
-    const response = await env.AI.run(env.AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fp8", {
-      messages: [
-        { role: "system", content: "Anda adalah SCM Procurement Copilot untuk perusahaan Indonesia. Berikan analisis procurement, KAK/TOR, vendor, kontrak dan sourcing secara profesional. Jangan mengarang fakta atau menyetujui keputusan yang harus dilakukan manusia." },
-        { role: "user", content: prompt }
-      ]
-    });
-    return json({ ok: true, result: response });
+    const generated = await runWorkersAi(env, [
+      { role: "system", content: "Anda adalah SCM Procurement Copilot untuk perusahaan Indonesia. Berikan analisis procurement, KAK/TOR, vendor, kontrak dan sourcing secara profesional. Jangan mengarang fakta atau menyetujui keputusan yang harus dilakukan manusia." },
+      { role: "user", content: prompt }
+    ]);
+    return json({ ok: true, model: generated.model, result: generated.content });
   }
 
   const resource = path[0];
